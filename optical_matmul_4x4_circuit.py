@@ -24,6 +24,11 @@ class ProgrammableCascade2x2Mesh(i3.Circuit):
     - ``arm_a``, ``arm_b``: heated-arm length in each MZI stage.
     - ``coupler_a``, ``coupler_b``: directional-coupler straight length per stage
       (changes coupling / splitting in ``SiDirectionalCouplerS`` compact models).
+
+    Optical ports:  in1, in2, out1, out2
+    Electrical ports (exposed for time-domain testbench driving):
+        elec_a_top_1/2, elec_a_bot_1/2  — stage A heater terminals
+        elec_b_top_1/2, elec_b_bot_1/2  — stage B heater terminals
     """
 
     _name_prefix = "PROG2X2"
@@ -55,7 +60,23 @@ class ProgrammableCascade2x2Mesh(i3.Circuit):
         ]
 
     def _default_exposed_ports(self):
-        return {"mzi_a:in1": "in1", "mzi_a:in2": "in2", "mzi_b:out1": "out1", "mzi_b:out2": "out2"}
+        return {
+            # Optical signal ports
+            "mzi_a:in1": "in1",
+            "mzi_a:in2": "in2",
+            "mzi_b:out1": "out1",
+            "mzi_b:out2": "out2",
+            # Heater electrical ports — exposed so a time-domain testbench can
+            # drive them with FunctionExcitation instead of using v_bias_dc.
+            "mzi_a:elec_top_1": "elec_a_top_1",
+            "mzi_a:elec_top_2": "elec_a_top_2",
+            "mzi_a:elec_bot_1": "elec_a_bot_1",
+            "mzi_a:elec_bot_2": "elec_a_bot_2",
+            "mzi_b:elec_top_1": "elec_b_top_1",
+            "mzi_b:elec_top_2": "elec_b_top_2",
+            "mzi_b:elec_bot_1": "elec_b_bot_1",
+            "mzi_b:elec_bot_2": "elec_b_bot_2",
+        }
 
 
 class OpticalCascadeOneBranch2x2(i3.Circuit):
