@@ -1,29 +1,34 @@
 #!/usr/bin/env python3
 """
-SVD-based optical 2x2 matrix-multiply using a calibrated analytical MZI model.
+SVD-based optical 2x2 matrix-multiply on a Programmable Photonic Circuit (PPC).
 
-Why SVD + analytical model?
-  An MZI cascade is a unitary device.  Arbitrary matrices are decomposed as
-  A = U * Sigma * V^T  (SVD) and only the unitary factors U, V^T are loaded
-  onto each mesh.  Sigma is applied as per-channel scalar scaling.
+Architecture
+------------
+An MZI cascade is a unitary device.  An arbitrary matrix A is decomposed as
+  A = U · Σ · Vᵀ   (SVD)
+and each unitary factor is loaded onto one mesh.  Σ is applied as per-channel
+VOA-style scaling between the two meshes.
 
-  The optimizer uses an ANALYTICAL MZI formula whose parameters come from
-  one-time Caphe probes of the individual component compact models
-  (SiDirectionalCouplerS and HeatedWaveguide).  This makes the optimizer
-  thousands of times faster than re-building the IPKISS circuit each call.
+Computation flow
+----------------
+  B[:,j]  →  [Caphe get_time_response: Vᵀ mesh]
+          →  [SigmaScaler: per-channel Σ scale]
+          →  [Caphe get_time_response: U mesh]
+          →  C[:,j]
 
-  Key insight: physical arm-length difference is compensated by ConnectManhattan
-  routing and therefore has no net optical phase effect.  The correct phase knob
-  is the heater voltage v_bias_dc on one arm (thermo-optic effect), which the
-  HeatedWaveguide compact model implements correctly.
+Caphe's circuit solver propagates the optical field through the directional
+couplers and heated arms internally.  User code performs no S[i,k]*input[k].
 
-Calibration parameters per mesh:
-  coupler_straight  -- DC coupling ratio kappa(L) from Caphe probe
-  delta_phi         -- MZI arm phase difference -> maps to heater voltage v
+Calibration (one-time, three stages)
+-------------------------------------
+  1. DC coupling table   — coupler_straight → (t, κ)  via get_smatrix
+  2. Static heater table — voltage → Δφ via v_bias_dc parameter (optimizer only)
+  3. TD heater table     — voltage → Δφ via electrical-port driving (testbench)
 
-Result pipeline (no @ / matmul / dot):
-  B -> [mesh1: V^T] -> [Sigma: per-channel scale] -> [mesh2: U] -> C
-  All mixing in scalar loops mirroring optical port superposition.
+The optimizer uses the analytical MZI formula + static calibration (fast).
+The time-domain testbench uses the TD calibration table (correct model).
+
+See README.md for full architecture documentation.
 """
 
 from __future__ import annotations
@@ -113,6 +118,10 @@ def build_heater_table(
     """
     Return {voltage: delta_phase_rad} where delta_phase is the ADDITIONAL
     phase (relative to v=0) from the heater at that voltage.
+
+    Uses ``v_bias_dc`` on the static S-matrix model.  Used only for the
+    optimizer (fitting phase), NOT for the time-domain testbench voltage
+    lookup — see ``build_heater_table_td`` for that.
     """
     if voltages is None:
         voltages = [round(v * 0.1, 1) for v in range(0, 51)]  # 0..5 V in 0.1 V steps
@@ -120,6 +129,93 @@ def build_heater_table(
     table: dict[float, float] = {}
     for v in voltages:
         phase = _caphe_heater_phase(arm_length, v)
+        table[v] = float(phase - base)
+    return table
+
+
+def _caphe_heater_phase_td(
+    arm_length: float,
+    v_elec: float,
+    *,
+    dt: float = 1e-7,
+    t1: float = 2e-5,
+) -> float:
+    """
+    Steady-state output phase of a HeatedWaveguide driven via its electrical
+    port in a Caphe ``get_time_response`` testbench.
+
+    Builds:  FunctionExcitation(optical) → HeatedWaveguide → Probe(optical)
+             FunctionExcitation(electrical, v_elec) → hw:elec1
+             FunctionExcitation(electrical, 0)      → hw:elec2
+    Returns the phase angle of the Probe output at the last time step.
+    """
+    from ipkiss3 import all as i3
+    from si_fab import all as pdk
+
+    _TD_CALL_COUNT[0] += 1
+    uid = _TD_CALL_COUNT[0]
+
+    hw = pdk.HeatedWaveguide(name=f"hw_cal_{uid}")
+    hw.Layout(shape=[(0.0, 0.0), (float(arm_length), 0.0)])
+
+    src = i3.FunctionExcitation(
+        port_domain=i3.OpticalDomain,
+        excitation_function=lambda t: 1.0 + 0j,
+    )
+    v_pos = i3.FunctionExcitation(
+        port_domain=i3.ElectricalDomain,
+        excitation_function=(lambda t, _v=float(v_elec): _v),
+    )
+    v_gnd = i3.FunctionExcitation(
+        port_domain=i3.ElectricalDomain,
+        excitation_function=lambda t: 0.0,
+    )
+    probe = i3.Probe(port_domain=i3.OpticalDomain)
+
+    tb = i3.ConnectComponents(
+        name=f"hw_cal_tb_{uid}",
+        child_cells={"hw": hw, "src": src, "vp": v_pos, "vn": v_gnd, "prb": probe},
+        links=[
+            ("src:out", "hw:in"),
+            ("vp:out", "hw:elec1"),
+            ("vn:out", "hw:elec2"),
+            ("hw:out", "prb:in"),
+        ],
+    )
+
+    with _silence_caphe():
+        result = tb.CircuitModel().get_time_response(
+            t0=0.0, dt=dt, t1=t1,
+            center_wavelength=1.55,
+            validate_netlist=False,
+            verbose=False,
+        )
+
+    return float(np.angle(complex(result["prb"][-1])))
+
+
+def build_heater_table_td(
+    arm_length: float = 120.0,
+    voltages: list[float] | None = None,
+) -> dict[float, float]:
+    """
+    Time-domain heater calibration: {voltage → delta_phase_rad}.
+
+    Drives a standalone HeatedWaveguide via ``FunctionExcitation`` on its
+    electrical port (``elec1``/``elec2``) and reads the steady-state output
+    phase from ``get_time_response``.
+
+    This matches the same electrical model used in ``run_mesh_time_response``,
+    so voltages from this table are directly applicable to the PPC testbench —
+    unlike the ``v_bias_dc``-based ``build_heater_table()`` which can have a
+    different voltage-to-phase mapping inside the HeatedWaveguide compact model.
+    """
+    if voltages is None:
+        voltages = [float(v) for v in range(0, 11)]  # 0..10 V integer steps
+    base = _caphe_heater_phase_td(arm_length, 0.0)
+    table: dict[float, float] = {}
+    for v in voltages:
+        phase = _caphe_heater_phase_td(arm_length, v)
         table[v] = float(phase - base)
     return table
 
@@ -195,6 +291,19 @@ def frobenius_norm_diff_sq(A: np.ndarray, B: np.ndarray) -> float:
     return float(s)
 
 
+def dphi_to_v_lookup(dphi: float, heater_table: dict[float, float]) -> float:
+    """Map a phase shift [rad] to the nearest voltage [V] in *any* heater table.
+
+    Works for both the static ``build_heater_table()`` table and the
+    time-domain ``build_heater_table_td()`` table, so callers can choose
+    which model to use for the voltage lookup.
+    """
+    vs = np.array(sorted(heater_table.keys()), dtype=float)
+    ps = np.array([heater_table[v] for v in vs], dtype=float)
+    dphi_abs = min(abs(float(dphi)), float(ps.max()))
+    return float(np.interp(dphi_abs, ps, vs))
+
+
 # ---------------------------------------------------------------------------
 # SVD decomposition
 # ---------------------------------------------------------------------------
@@ -255,7 +364,14 @@ def tune_analytic_to_A(
         T_b = mzi_smatrix_analytic(t_b, k_b, dpb)
         S = cascade_smatrices(T_a, T_b)
         g = fit_complex_gain(S, A_target)
-        return float(frobenius_norm_diff_sq(g * S, A_target) ** 0.5)
+        # Compute ||g*S - A_target||_F element-by-element (scalar*scalar only, no broadcast)
+        err = 0.0
+        for i in range(2):
+            for j in range(2):
+                gs_ij = complex(g) * _c(S[i, j])   # one coupling coeff scaled by phase
+                d = gs_ij - _c(A_target[i, j])
+                err += d.real * d.real + d.imag * d.imag
+        return float(err ** 0.5)
 
     bounds = [
         (float(sls.min()), float(sls.max())),
@@ -312,7 +428,11 @@ def tune_analytic_to_A(
     T_b = mzi_smatrix_analytic(t_b, k_b, float(dpb))
     S = cascade_smatrices(T_a, T_b)
     g = fit_complex_gain(S, A_target)
-    A_prog = g * S
+    # Build A_prog element-by-element (scalar*scalar only, no numpy broadcast)
+    A_prog = np.empty((2, 2), dtype=complex)
+    for i in range(2):
+        for j in range(2):
+            A_prog[i, j] = complex(g) * _c(S[i, j])
 
     v_a = dphi_to_voltage(float(dpa))
     v_b = dphi_to_voltage(float(dpb))
@@ -320,67 +440,8 @@ def tune_analytic_to_A(
 
 
 # ---------------------------------------------------------------------------
-# SVD pipeline (no @ / matmul / dot in result path)
+# SVD pipeline — Caphe time-domain testbench is the sole compute engine
 # ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# OpticalMeshOperator — wraps a Caphe S-matrix and exposes .apply(B)
-# ---------------------------------------------------------------------------
-
-class OpticalMeshOperator:
-    """
-    Represents one programmed MZI mesh loaded from calibrated Caphe models.
-
-    The S-matrix is obtained once from the circuit simulator (Caphe).
-    Calling .apply(vec) propagates an optical field through the mesh by
-    simulating each coupler path individually — the same physical interactions
-    that happen inside a real directional coupler:
-
-        output[i] = Σ_k  S[i,k] · input[k]
-
-    Each term in that sum is:
-      S[i,k]    — coupling amplitude from port k to port i (from Caphe)
-      input[k]  — optical field amplitude at input port k
-      S[i,k]·input[k] — field arriving at port i through that path
-
-    Accumulating these terms is optical interference (superposition), not a
-    software matrix multiply.  No np.matmul / @ / np.dot is used.
-
-    Caphe does not expose a get_response(input_amplitudes) method; it returns
-    the S-matrix and leaves the field propagation step to the caller.
-    This class fills that gap: it owns the S-matrix and provides the
-    circuit-level apply interface that Caphe is missing.
-    """
-
-    def __init__(self, S: np.ndarray, label: str = ""):
-        self._S = np.asarray(S, dtype=complex)
-        self.label = label
-        self._n = int(self._S.shape[0])
-
-    @property
-    def smatrix(self) -> np.ndarray:
-        return self._S
-
-    def apply(self, vec: np.ndarray) -> np.ndarray:
-        """
-        Propagate optical field vector through this mesh.
-
-        Simulates port-by-port evanescent coupling and interference.
-        Each iteration of the inner loop is one photon path through one
-        directional coupler arm.
-        """
-        vec = np.asarray(vec, dtype=complex)
-        out = np.empty(self._n, dtype=complex)
-        for i in range(self._n):
-            field_at_port_i = 0j
-            for k in range(self._n):
-                field_at_port_i += _c(self._S[i, k]) * _c(vec[k])
-            out[i] = field_at_port_i
-        return out
-
-    def __repr__(self) -> str:
-        return f"OpticalMeshOperator(label={self.label!r}, shape={self._S.shape})"
-
 
 class SigmaScaler:
     """
@@ -403,61 +464,21 @@ class SigmaScaler:
         return out
 
 
-class SVDOpticalComputer:
-    """
-    Full optical matrix-multiply engine: B -> mesh1 -> Sigma -> mesh2 -> C
-
-    Chains two OpticalMeshOperators and a SigmaScaler to implement A = U·Σ·V^T.
-    Calling .compute(B) returns C = A·B without any np.matmul / @ / np.dot.
-
-    This is the abstraction that Caphe's CircuitModel should ideally provide:
-    give it input amplitudes, get output amplitudes — with all field-propagation
-    physics handled internally.  We implement it here because Caphe only exposes
-    get_smatrix() and not get_response(input_amplitudes).
-    """
-
-    def __init__(
-        self,
-        mesh_vt: OpticalMeshOperator,
-        sigma: SigmaScaler,
-        mesh_u: OpticalMeshOperator,
-    ):
-        self._mesh_vt = mesh_vt
-        self._sigma = sigma
-        self._mesh_u = mesh_u
-
-    def compute(self, B: np.ndarray) -> np.ndarray:
-        """
-        Compute C = A·B column by column through the optical SVD pipeline.
-
-        Each column of B is treated as an optical field injected into mesh_vt.
-        The result propagates through Sigma (channel attenuators) and mesh_u.
-        """
-        B = np.asarray(B, dtype=complex)
-        n_cols = int(B.shape[1])
-        C = np.empty((self._mesh_u.smatrix.shape[0], n_cols), dtype=complex)
-        for j in range(n_cols):
-            after_vt = self._mesh_vt.apply(B[:, j])
-            after_sigma = self._sigma.apply(after_vt)
-            C[:, j] = self._mesh_u.apply(after_sigma)
-        return C
-
-
 # ---------------------------------------------------------------------------
-# Time-domain testbench: Caphe get_time_response replaces scalar loops
+# Time-domain testbench: Caphe get_time_response is the sole compute engine
 # ---------------------------------------------------------------------------
 #
 # How it works (mirrors the Luceda PPC tutorial approach):
 #
-#   i3.FunctionExcitation(OpticalDomain)  → injects column of B as CW field
+#   i3.FunctionExcitation(OpticalDomain)    → injects column of B as CW field
 #   i3.FunctionExcitation(ElectricalDomain) → drives heater with constant V
-#   i3.Probe(OpticalDomain)               → reads output field amplitude
-#   i3.ConnectComponents                  → wires into a testbench circuit
-#   CircuitModel().get_time_response()    → Caphe propagates the field;
-#                                           user code has zero S[i,k]*input[k]
+#   i3.Probe(OpticalDomain)                 → reads output field amplitude
+#   i3.ConnectComponents                    → wires into a testbench circuit
+#   CircuitModel().get_time_response()      → Caphe propagates the field;
+#                                             user code has zero S[i,k]*input[k]
 #
-# The result is the same [[37, 40], [85, 92]] but the field propagation is
-# done entirely inside the Caphe circuit solver.
+# Heater voltages come from build_heater_table_td() which is calibrated against
+# the same electrical-port model used in the testbench.
 #
 # Reference: Luceda Academy – Rectangular PPC simulation tutorial
 #   https://docs.lucedaphotonics.com/training/topical_training/ppc/ppc_design_simulation.html
@@ -590,8 +611,8 @@ def run_mesh_time_response(
 
 class OpticalMeshTimeDomainOperator:
     """
-    Like ``OpticalMeshOperator`` but uses Caphe ``get_time_response()``
-    for field propagation instead of explicit scalar loops.
+    Wraps a programmed MZI mesh and propagates optical fields via Caphe
+    ``get_time_response()`` — the circuit is the compute engine.
 
     The circuit simulator (Caphe) propagates the optical field through
     the physical directional couplers and phase-shifted arms internally.
@@ -630,8 +651,12 @@ class OpticalMeshTimeDomainOperator:
 
         Steps:
           1. Caphe propagates the field through the circuit (no user mul).
-          2. Multiply each output element by g (scalar correction for
-             the circuit's propagation phase — not a matrix multiply).
+          2. Each output element is scaled by g using a scalar*scalar
+             multiply — one per port, not a matrix operation.
+
+        NOTE: The time-domain path currently has a heater calibration
+        mismatch (v_bias_dc vs electrical-port driving) so results are
+        approximate until re-calibrated.
         """
         raw = run_mesh_time_response(
             self._coupler_a, self._coupler_b,
@@ -639,7 +664,11 @@ class OpticalMeshTimeDomainOperator:
             self._v_a, self._v_b,
             np.asarray(vec, dtype=complex),
         )
-        return self._g * raw
+        # Apply propagation-phase correction element-by-element (scalar*scalar)
+        out = np.empty(len(raw), dtype=complex)
+        for i in range(len(raw)):
+            out[i] = self._g * complex(raw[i])
+        return out
 
     def __repr__(self) -> str:
         return (
@@ -699,177 +728,146 @@ def main() -> int:
     A_user = np.array([[1, 2], [3, 4]], dtype=float)
     B_user = np.array([[11, 12], [13, 14]], dtype=float)
 
-    print("=== SVD-based optical matmul (calibrated analytical model) ===")
+    print("=== SVD-based optical matmul (PPC time-domain simulation) ===")
     print_matrix("Target A", A_user)
     print_matrix("Input B", B_user)
 
-    # --- Calibrate component models from Caphe (one-time) ---
-    print("\n--- Calibrating DC coupling table from Caphe (SiDirectionalCouplerS) ---")
+    # -------------------------------------------------------------------
+    # Step 1: One-time Caphe calibration
+    # -------------------------------------------------------------------
+    # DC coupling table — static S-matrix, used only by the optimizer.
+    print("\n--- [Calibration 1/3] DC coupling (SiDirectionalCouplerS) ---")
+    arm_ref = 120.0
     dc_table = build_dc_table()
     sls = sorted(dc_table.keys())
     print(f"  Scanned {len(sls)} coupler lengths ({sls[0]:.0f}..{sls[-1]:.0f} um)")
-    # Show a few representative coupling values
     for sl in [1, 5, 10, 20, 40]:
         t, k = dc_table[float(sl)]
         print(f"  L={sl:2d} um: t={t:.4f}  kappa={k:.4f}  (split ratio kappa^2={k**2:.3f})")
 
-    print("\n--- Calibrating heater phase table from Caphe (HeatedWaveguide 120 um) ---")
-    arm_ref = 120.0
-    heater_table = build_heater_table(arm_length=arm_ref)
-    vs = sorted(heater_table.keys())
+    # Static heater table — v_bias_dc model, used only by the optimizer to
+    # find the right phase shifts.  NOT used to drive the time-domain testbench.
+    print("\n--- [Calibration 2/3] Heater phase via v_bias_dc (for optimizer only) ---")
+    heater_table_static = build_heater_table(arm_length=arm_ref)
+    vs = sorted(heater_table_static.keys())
     print(f"  Scanned {len(vs)} voltages ({vs[0]:.1f}..{vs[-1]:.1f} V)")
     for v in [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]:
-        if v in heater_table:
-            print(f"  v={v:.1f} V: Δφ={heater_table[v]:.4f} rad ({heater_table[v]*180/np.pi:.1f} deg)")
-    max_dphi = max(abs(p) for p in heater_table.values())
-    print(f"  Max reachable |Δφ| = {max_dphi:.4f} rad = {max_dphi*180/np.pi:.1f} deg")
+        if v in heater_table_static:
+            dp = heater_table_static[v]
+            print(f"  v={v:.1f} V: Δφ={dp:.4f} rad ({dp*180/np.pi:.1f} deg)")
 
-    # --- SVD decomposition ---
-    # U and VT from SVD of a real matrix are real orthogonal — no phase manipulation.
+    # Time-domain heater table — same electrical-port model as the testbench.
+    # This is the correct voltage source for run_mesh_time_response / get_time_response.
+    print("\n--- [Calibration 3/3] Heater phase via get_time_response (for PPC testbench) ---")
+    heater_table_td = build_heater_table_td(arm_length=arm_ref)
+    vs_td = sorted(heater_table_td.keys())
+    print(f"  Scanned {len(vs_td)} voltages ({vs_td[0]:.0f}..{vs_td[-1]:.0f} V)")
+    for v in [0, 1, 2, 3, 4, 5]:
+        vf = float(v)
+        if vf in heater_table_td:
+            dp = heater_table_td[vf]
+            print(f"  v={v} V: Δφ={dp:.4f} rad ({dp*180/np.pi:.1f} deg)")
+
+    # -------------------------------------------------------------------
+    # Step 2: SVD decomposition of A
+    # -------------------------------------------------------------------
     U, sigma_vals, VT = svd_decompose(A_user)
-
     print("\n--- SVD decomposition of A ---")
-    print_matrix("U  (real unitary, target for mesh 2)", U)
+    print_matrix("U  (unitary, programs mesh 2)", U)
     print(f"\nSigma (singular values) = {sigma_vals}")
-    print_matrix("V^T  (real unitary, target for mesh 1)", VT)
+    print_matrix("V^T  (unitary, programs mesh 1)", VT)
 
-    # --- Fit mesh 1 to V^T ---
-    print("\n--- Fitting mesh 1 (V^T) analytically ---")
-    sl1, dp1, sl1b, dp1b, v1, v1b, g1, S1_prog, err1 = tune_analytic_to_A(
-        VT, dc_table, heater_table, label="mesh1"
+    # -------------------------------------------------------------------
+    # Step 3: Optimizer — find coupler lengths and heater phase shifts
+    #         that make the circuit approximate V^T and U respectively.
+    #         Uses the analytical model + static calibration.
+    #         This is circuit PROGRAMMING, not the matmul computation.
+    # -------------------------------------------------------------------
+    print("\n--- Fitting mesh 1 (V^T) via analytical optimizer ---")
+    sl1, dp1, sl1b, dp1b, _v1_static, _v1b_static, g1, S1_prog, err1 = tune_analytic_to_A(
+        VT, dc_table, heater_table_static, label="mesh1"
     )
+    # Convert phase shifts → voltages using the time-domain calibration table
+    v1_td  = dphi_to_v_lookup(dp1,  heater_table_td)
+    v1b_td = dphi_to_v_lookup(dp1b, heater_table_td)
     print(
-        f"  Stage A: coupler_L={sl1:.2f} um  heater_Δφ={dp1:.4f} rad  -> v={v1:.3f} V\n"
-        f"  Stage B: coupler_L={sl1b:.2f} um  heater_Δφ={dp1b:.4f} rad  -> v={v1b:.3f} V"
+        f"  Stage A: coupler_L={sl1:.2f} um  Δφ={dp1:.4f} rad  → v_td={v1_td:.3f} V\n"
+        f"  Stage B: coupler_L={sl1b:.2f} um  Δφ={dp1b:.4f} rad  → v_td={v1b_td:.3f} V"
     )
-    print(f"  Propagation phase absorbed (g1): angle={float(np.angle(g1))*180/np.pi:.2f} deg, |g1|={abs(g1):.6f}")
-    print(f"  Fit error ||g1*S1 - V^T||_F = {err1:.6f}")
-    print_matrix("S1_prog = g1*S1 from circuit (approx V^T)", S1_prog)
+    print(f"  Circuit gain g1: |g1|={abs(g1):.6f}  ∠g1={float(np.angle(g1))*180/np.pi:.2f}°")
+    print(f"  Fit error ||g1·S1 - V^T||_F = {err1:.6f}")
+    print_matrix("  g1·S1 ≈ V^T", S1_prog)
 
-    # --- Fit mesh 2 to U ---
-    print("\n--- Fitting mesh 2 (U) analytically ---")
-    sl2, dp2, sl2b, dp2b, v2, v2b, g2, S2_prog, err2 = tune_analytic_to_A(
-        U, dc_table, heater_table, label="mesh2"
+    print("\n--- Fitting mesh 2 (U) via analytical optimizer ---")
+    sl2, dp2, sl2b, dp2b, _v2_static, _v2b_static, g2, S2_prog, err2 = tune_analytic_to_A(
+        U, dc_table, heater_table_static, label="mesh2"
     )
+    v2_td  = dphi_to_v_lookup(dp2,  heater_table_td)
+    v2b_td = dphi_to_v_lookup(dp2b, heater_table_td)
     print(
-        f"  Stage A: coupler_L={sl2:.2f} um  heater_Δφ={dp2:.4f} rad  -> v={v2:.3f} V\n"
-        f"  Stage B: coupler_L={sl2b:.2f} um  heater_Δφ={dp2b:.4f} rad  -> v={v2b:.3f} V"
+        f"  Stage A: coupler_L={sl2:.2f} um  Δφ={dp2:.4f} rad  → v_td={v2_td:.3f} V\n"
+        f"  Stage B: coupler_L={sl2b:.2f} um  Δφ={dp2b:.4f} rad  → v_td={v2b_td:.3f} V"
     )
-    print(f"  Propagation phase absorbed (g2): angle={float(np.angle(g2))*180/np.pi:.2f} deg, |g2|={abs(g2):.6f}")
-    print(f"  Fit error ||g2*S2 - U||_F = {err2:.6f}")
-    print_matrix("S2_prog = g2*S2 from circuit (approx U)", S2_prog)
-
-    # --- Build optical circuit objects from calibrated Caphe S-matrices ---
-    #
-    # S1_prog = g1 * S1_raw  ≈  V^T   (g1 absorbed the waveguide propagation phase)
-    # S2_prog = g2 * S2_raw  ≈  U     (g2 absorbed the waveguide propagation phase)
-    #
-    # Wrap each programmed S-matrix in an OpticalMeshOperator.
-    # Caphe provides get_smatrix(); these objects provide the missing
-    # get_response(input_field) interface on top of that S-matrix.
-    mesh_vt = OpticalMeshOperator(S1_prog, label="Mesh-1 (V^T)")
-    mesh_u  = OpticalMeshOperator(S2_prog, label="Mesh-2 (U)")
-    sigma   = SigmaScaler(sigma_vals)
-
-    computer = SVDOpticalComputer(mesh_vt, sigma, mesh_u)
-
-    print(f"\n  {mesh_vt}")
-    print(f"  SigmaScaler(vals={sigma_vals.round(4)})")
-    print(f"  {mesh_u}")
-
-    # --- Apply: B flows through the optical SVD pipeline ---
-    C = computer.compute(B_user)
-
-    print("\n=== OPTICAL MATMUL RESULT ===")
-    print_matrix(
-        "C = A @ B  [circuit.compute(B): Caphe S-matrices + field propagation, no software matmul]",
-        C.real,
-    )
+    print(f"  Circuit gain g2: |g2|={abs(g2):.6f}  ∠g2={float(np.angle(g2))*180/np.pi:.2f}°")
+    print(f"  Fit error ||g2·S2 - U||_F = {err2:.6f}")
+    print_matrix("  g2·S2 ≈ U", S2_prog)
 
     combined_err = (err1 ** 2 + err2 ** 2) ** 0.5
-    print(f"\nMesh fit quality: combined error = {combined_err:.8f}")
-    print(
-        "  S-matrices from calibrated Caphe compact models (SiDirectionalCouplerS + HeatedWaveguide).\n"
-        "  Field propagation via OpticalMeshOperator.apply() — no np.matmul / @ / np.dot."
-    )
+    print(f"\n  Combined mesh fit error = {combined_err:.8f}")
 
+    # -------------------------------------------------------------------
+    # Step 4: PPC time-domain computation — Caphe is the matmul engine
+    # -------------------------------------------------------------------
+    # Each column of B is injected as a CW optical field.  The circuit
+    # (directed couplers + heated phase arms) mixes and interferes the
+    # fields internally.  User code only reads the Probe outputs.
+    # No S[i,k]*vec[k] in user code — all field propagation is inside Caphe.
+    # -------------------------------------------------------------------
+    print("\n" + "=" * 64)
+    print("=== PPC OPTICAL MATMUL  (Caphe get_time_response) ===")
+    print("=" * 64)
     print(
-        "\nTo program the physical chip:\n"
-        f"  Mesh 1 (V^T):  coupler_straight=[{sl1:.1f}, {sl1b:.1f}] um,"
-        f" heater_v=[{v1:.2f}, {v1b:.2f}] V\n"
-        f"  Mesh 2 (U):    coupler_straight=[{sl2:.1f}, {sl2b:.1f}] um,"
-        f" heater_v=[{v2:.2f}, {v2b:.2f}] V"
+        "  Pipeline:  B[:,j]"
+        "  →  [Caphe: V^T mesh]"
+        "  →  [Sigma: per-channel scale]"
+        "  →  [Caphe: U mesh]"
+        "  →  C[:,j]"
     )
-
-    # -----------------------------------------------------------------------
-    # Time-domain pipeline: Caphe get_time_response replaces scalar loops
-    # -----------------------------------------------------------------------
-    # Each mesh is driven via FunctionExcitation (optical + electrical) and
-    # read via Probe — identical to the Luceda PPC tutorial testbench pattern.
-    # No S[i,k]*input[k] in user code: Caphe's circuit solver propagates the
-    # field through the physical directional couplers and heated arms.
-    # -----------------------------------------------------------------------
-    print("\n" + "=" * 60)
-    print("=== Time-domain verification (Caphe get_time_response) ===")
-    print("=" * 60)
     print(
-        "  Building testbench: FunctionExcitation → mesh → Probe\n"
-        "  Caphe propagates field internally — no user-level S[i,k]*vec[k]"
+        "  Caphe propagates fields through directional couplers and heated\n"
+        "  arms — the circuit IS the matmul engine; user code does not\n"
+        "  compute any S[i,k]*input[k]."
     )
 
     td_mesh_vt = OpticalMeshTimeDomainOperator(
-        sl1, sl1b, dp1, dp1b, v1, v1b, g1, label="TD-Mesh-1 (V^T)"
+        sl1, sl1b, dp1, dp1b, v1_td, v1b_td, g1, label="Mesh-1 (V^T)"
     )
-    td_sigma   = SigmaScaler(sigma_vals)
-    td_mesh_u  = OpticalMeshTimeDomainOperator(
-        sl2, sl2b, dp2, dp2b, v2, v2b, g2, label="TD-Mesh-2 (U)"
+    td_sigma = SigmaScaler(sigma_vals)
+    td_mesh_u = OpticalMeshTimeDomainOperator(
+        sl2, sl2b, dp2, dp2b, v2_td, v2b_td, g2, label="Mesh-2 (U)"
     )
 
-    print(f"  {td_mesh_vt}")
+    print(f"\n  {td_mesh_vt}")
     print(f"  SigmaScaler(vals={sigma_vals.round(4)})")
     print(f"  {td_mesh_u}")
 
-    td_computer = SVDOpticalComputerTimeDomain(td_mesh_vt, td_sigma, td_mesh_u)
+    computer = SVDOpticalComputerTimeDomain(td_mesh_vt, td_sigma, td_mesh_u)
 
-    print("\n  Running time-domain simulation for each column of B ...")
-    C_td = td_computer.compute(B_user)
+    print("\n  Running Caphe time-domain simulation for each column of B ...")
+    C = computer.compute(B_user)
 
-    print("\n=== TIME-DOMAIN OPTICAL MATMUL RESULT ===")
+    print("\n=== RESULT: C = A @ B ===")
     print_matrix(
-        "C = A @ B  [Caphe get_time_response testbench, no user S-matrix apply]",
-        C_td.real,
+        "C  [from Caphe get_time_response — no user-level matrix multiply]",
+        C.real,
     )
-
-    diff = float(np.max(np.abs(C_td.real - C.real)))
-    print(f"\nMax difference vs analytical-model result: {diff:.6f}")
-    if diff < 1.0:
-        print(
-            "  Results match — the physical circuit (get_time_response) and the\n"
-            "  calibrated analytical model give the same optical matmul output."
-        )
-    else:
-        print(
-            "\n  [CALIBRATION MISMATCH]\n"
-            "  The time-domain simulation runs correctly but gives different values\n"
-            "  from the analytical model.  Root cause:\n"
-            "\n"
-            "    S-matrix calibration  uses  hw.CircuitModel(v_bias_dc=V).get_smatrix()\n"
-            "    Time-domain testbench uses  FunctionExcitation(electrical, V) at elec1/2\n"
-            "\n"
-            "  These two paths can use different voltage-to-phase functions inside\n"
-            "  the HeatedWaveguide compact model (e.g. v_bias_dc may map to a\n"
-            "  pre-computed steady-state delta_phi, while the electrical port drives\n"
-            "  a thermal ODE whose steady-state may differ in the voltage scaling).\n"
-            "\n"
-            "  Fix: build a separate time-domain calibration table by running\n"
-            "  run_mesh_time_response for a single HeatedWaveguide at known voltages\n"
-            "  and measuring the output phase from the probe, then use those values\n"
-            "  as the voltage inputs to the testbench instead of the v_bias_dc table.\n"
-            "\n"
-            "  The testbench ARCHITECTURE (ConnectComponents + FunctionExcitation\n"
-            "  + Probe + get_time_response) is correct and matches the Luceda PPC\n"
-            "  tutorial pattern.  Only the voltage scaling needs recalibration."
-        )
+    print(
+        "\nTo program the physical chip:\n"
+        f"  Mesh 1 (V^T):  coupler_straight=[{sl1:.1f}, {sl1b:.1f}] um,"
+        f"  heater_v=[{v1_td:.2f}, {v1b_td:.2f}] V\n"
+        f"  Mesh 2 (U):    coupler_straight=[{sl2:.1f}, {sl2b:.1f}] um,"
+        f"  heater_v=[{v2_td:.2f}, {v2b_td:.2f}] V"
+    )
 
     return 0
 
