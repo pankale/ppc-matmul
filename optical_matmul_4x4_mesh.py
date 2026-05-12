@@ -127,6 +127,17 @@ class ProgrammableMesh4x4(i3.Circuit):
                 bend_radius=br, min_straight=0,
             ),
 
+            # --- passthrough: column 0 → column 2 (modes 1 and 4, bypassing column 1) ---
+            # mzi_12:out1 → mzi_12b:in1  (mode 1, bypasses mzi_23)
+            # mzi_34:out2 → mzi_34b:in2  (mode 4, bypasses mzi_23)
+            i3.ConnectManhattan(
+                [
+                    ("mzi_12:out1",  "mzi_12b:in1"),
+                    ("mzi_34:out2",  "mzi_34b:in2"),
+                ],
+                bend_radius=br, min_straight=0,
+            ),
+
             # --- interconnects: column 1 → column 2 ---
             # mzi_23:out1 → mzi_12b:in2  (mode 2)
             # mzi_23:out2 → mzi_34b:in1  (mode 3)
