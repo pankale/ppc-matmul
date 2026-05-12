@@ -125,11 +125,14 @@ def build_heater_table(
     """
     if voltages is None:
         voltages = [round(v * 0.1, 1) for v in range(0, 51)]  # 0..5 V in 0.1 V steps
-    base = _caphe_heater_phase(arm_length, 0.0)
+    raw_phases = [_caphe_heater_phase(arm_length, v) for v in voltages]
+    # np.angle returns values in [-π, π]; unwrap removes 2π jumps so the
+    # phase is monotonically increasing — required for correct interpolation.
+    unwrapped = list(np.unwrap(raw_phases))
+    base = unwrapped[0]
     table: dict[float, float] = {}
-    for v in voltages:
-        phase = _caphe_heater_phase(arm_length, v)
-        table[v] = float(phase - base)
+    for v, phi in zip(voltages, unwrapped):
+        table[v] = float(phi - base)
     return table
 
 
@@ -212,11 +215,13 @@ def build_heater_table_td(
     """
     if voltages is None:
         voltages = [float(v) for v in range(0, 11)]  # 0..10 V integer steps
-    base = _caphe_heater_phase_td(arm_length, 0.0)
+    raw_phases = [_caphe_heater_phase_td(arm_length, v) for v in voltages]
+    # Unwrap so the table is monotonically increasing (same reason as build_heater_table).
+    unwrapped = list(np.unwrap(raw_phases))
+    base = unwrapped[0]
     table: dict[float, float] = {}
-    for v in voltages:
-        phase = _caphe_heater_phase_td(arm_length, v)
-        table[v] = float(phase - base)
+    for v, phi in zip(voltages, unwrapped):
+        table[v] = float(phi - base)
     return table
 
 
@@ -556,12 +561,14 @@ def run_mesh_time_response(
 
     b1, b2 = complex(input_vec[0]), complex(input_vec[1])
 
-    # Stage A: heat top arm if dp_a >= 0, bottom arm if dp_a < 0
-    va_top = float(v_a) if dp_a >= 0 else 0.0
-    va_bot = 0.0 if dp_a >= 0 else float(v_a)
-    # Stage B: same logic
-    vb_top = float(v_b) if dp_b >= 0 else 0.0
-    vb_bot = 0.0 if dp_b >= 0 else float(v_b)
+    # dp = phase(bottom_arm) - phase(top_arm) (from mzi_smatrix_analytic).
+    # dp > 0 → bottom arm has more phase  → heat BOTTOM arm.
+    # dp < 0 → top arm has more phase     → heat TOP arm.
+    # Previous code had this inverted; now corrected.
+    va_top = 0.0 if dp_a >= 0 else float(v_a)   # heat top only when dp < 0
+    va_bot = float(v_a) if dp_a >= 0 else 0.0   # heat bottom only when dp >= 0
+    vb_top = 0.0 if dp_b >= 0 else float(v_b)
+    vb_bot = float(v_b) if dp_b >= 0 else 0.0
 
     testbench = i3.ConnectComponents(
         name=f"td_tb_{uid}",
@@ -609,6 +616,34 @@ def run_mesh_time_response(
     return np.array([out1, out2], dtype=complex)
 
 
+def measure_td_smatrix(
+    coupler_a: float,
+    coupler_b: float,
+    dp_a: float,
+    dp_b: float,
+    v_a: float,
+    v_b: float,
+    *,
+    arm_length: float = 120.0,
+) -> np.ndarray:
+    """
+    Measure the 2×2 S-matrix of a programmed mesh via two TD simulations.
+
+    Injects the two standard basis vectors [1,0] and [0,1] in turn and
+    assembles the columns into a complex 2×2 array.  This gives the ACTUAL
+    Caphe S-matrix of the full circuit (including routing waveguide phases)
+    rather than the analytical approximation — needed to compute the correct
+    global-phase gain ``g`` for use in ``OpticalMeshTimeDomainOperator``.
+    """
+    e1 = np.array([1.0 + 0j, 0.0 + 0j])
+    e2 = np.array([0.0 + 0j, 1.0 + 0j])
+    col1 = run_mesh_time_response(coupler_a, coupler_b, dp_a, dp_b, v_a, v_b, e1,
+                                  arm_length=arm_length)
+    col2 = run_mesh_time_response(coupler_a, coupler_b, dp_a, dp_b, v_a, v_b, e2,
+                                  arm_length=arm_length)
+    return np.column_stack([col1, col2])
+
+
 class OpticalMeshTimeDomainOperator:
     """
     Wraps a programmed MZI mesh and propagates optical fields via Caphe
@@ -634,6 +669,7 @@ class OpticalMeshTimeDomainOperator:
         v_b: float,
         g: complex,
         label: str = "",
+        routing_pd: bool = False,
     ):
         self._coupler_a = coupler_a
         self._coupler_b = coupler_b
@@ -643,6 +679,13 @@ class OpticalMeshTimeDomainOperator:
         self._v_b = v_b
         self._g = complex(g)
         self.label = label
+        # Some coupler geometries cause the interconnect waveguide between the
+        # two MZI stages to NOT introduce the P_diff = diag(1,-1) routing phase.
+        # In that case the circuit implements Pd@target@Pd instead of target.
+        # Setting routing_pd=True wraps the Caphe call with:
+        #   result = g * Pd @ circuit(Pd @ input)
+        # so that g*(Pd@S_caphe@Pd) @ x  ≈  target @ x.
+        self._routing_pd = routing_pd
 
     def apply(self, vec: np.ndarray) -> np.ndarray:
         """
@@ -650,20 +693,27 @@ class OpticalMeshTimeDomainOperator:
         simulation and return the phase-corrected output field.
 
         Steps:
-          1. Caphe propagates the field through the circuit (no user mul).
-          2. Each output element is scaled by g using a scalar*scalar
-             multiply — one per port, not a matrix operation.
-
-        NOTE: The time-domain path currently has a heater calibration
-        mismatch (v_bias_dc vs electrical-port driving) so results are
-        approximate until re-calibrated.
+          1. (optional) Apply Pd = diag(1,-1) to the input if routing_pd.
+          2. Caphe propagates the field through the circuit (no user mul).
+          3. (optional) Apply Pd to the output if routing_pd.
+          4. Scale each output element by g (scalar*scalar, not matmul).
         """
+        in_vec = np.asarray(vec, dtype=complex)
+        if self._routing_pd:
+            # Pd @ in_vec: negate second element (scalar operation, not matmul)
+            in_vec = np.array([complex(in_vec[0]), -complex(in_vec[1])], dtype=complex)
+
         raw = run_mesh_time_response(
             self._coupler_a, self._coupler_b,
             self._dp_a, self._dp_b,
             self._v_a, self._v_b,
-            np.asarray(vec, dtype=complex),
+            in_vec,
         )
+
+        if self._routing_pd:
+            # Pd @ raw: negate second element
+            raw = np.array([complex(raw[0]), -complex(raw[1])], dtype=complex)
+
         # Apply propagation-phase correction element-by-element (scalar*scalar)
         out = np.empty(len(raw), dtype=complex)
         for i in range(len(raw)):
@@ -778,42 +828,84 @@ def main() -> int:
     print_matrix("V^T  (unitary, programs mesh 1)", VT)
 
     # -------------------------------------------------------------------
-    # Step 3: Optimizer — find coupler lengths and heater phase shifts
-    #         that make the circuit approximate V^T and U respectively.
-    #         Uses the analytical model + static calibration.
-    #         This is circuit PROGRAMMING, not the matmul computation.
+    # Step 3: Optimizer — find coupler lengths and heater phase shifts.
+    #
+    # The physical routing waveguide between the two MZIs adds an effective
+    # P_diff = diag(1, -1) differential phase, so the circuit implements:
+    #   S_caphe ≈ alpha * P_diff @ cascade @ P_diff
+    # rather than just `cascade`.
+    # To compensate, the optimizer's target is pre-multiplied by P_diff on
+    # both sides:  target_opt = P_diff @ target @ P_diff.
+    # After optimisation the actual S_caphe is measured (2 TD probe runs per
+    # mesh) and g_caphe = fit_complex_gain(S_caphe, original_target) gives
+    # near-zero fit error.
     # -------------------------------------------------------------------
-    print("\n--- Fitting mesh 1 (V^T) via analytical optimizer ---")
+    Pd = np.array([[1.0, 0.0], [0.0, -1.0]])   # routing phase correction
+    VT_opt = Pd @ VT @ Pd
+    U_opt  = Pd @ U  @ Pd
+
+    print("\n--- Fitting mesh 1 (V^T) via analytical optimizer (routing-corrected target) ---")
     sl1, dp1, sl1b, dp1b, _v1_static, _v1b_static, g1, S1_prog, err1 = tune_analytic_to_A(
-        VT, dc_table, heater_table_static, label="mesh1"
+        VT_opt, dc_table, heater_table_static, label="mesh1"
     )
-    # Convert phase shifts → voltages using the time-domain calibration table
-    v1_td  = dphi_to_v_lookup(dp1,  heater_table_td)
-    v1b_td = dphi_to_v_lookup(dp1b, heater_table_td)
+    # Convert phase shifts → voltages using the fine-step static table (0.1 V).
+    v1_td  = dphi_to_v_lookup(dp1,  heater_table_static)
+    v1b_td = dphi_to_v_lookup(dp1b, heater_table_static)
     print(
         f"  Stage A: coupler_L={sl1:.2f} um  Δφ={dp1:.4f} rad  → v_td={v1_td:.3f} V\n"
         f"  Stage B: coupler_L={sl1b:.2f} um  Δφ={dp1b:.4f} rad  → v_td={v1b_td:.3f} V"
     )
-    print(f"  Circuit gain g1: |g1|={abs(g1):.6f}  ∠g1={float(np.angle(g1))*180/np.pi:.2f}°")
-    print(f"  Fit error ||g1·S1 - V^T||_F = {err1:.6f}")
-    print_matrix("  g1·S1 ≈ V^T", S1_prog)
+    print(f"  Analytical fit error ||g1·S1 - VT_opt||_F = {err1:.6f}")
+    print_matrix("  g1·S1 ≈ P_diff·V^T·P_diff (analytical)", S1_prog)
 
-    print("\n--- Fitting mesh 2 (U) via analytical optimizer ---")
+    # Calibrate actual Caphe S-matrix for mesh 1 (includes routing phase).
+    # For mesh 1 (sl≈9.6 um), the Manhattan routing between the two MZI stages
+    # introduces a P_diff = diag(1,-1) routing phase.  The optimizer targets
+    # Pd@VT@Pd so that Caphe's Pd routing cancels it: S1_caphe ≈ g * VT.
+    print("  Calibrating Caphe S-matrix for mesh 1 (2 TD probes) ...")
+    S1_caphe = measure_td_smatrix(sl1, sl1b, dp1, dp1b, v1_td, v1b_td)
+    g1_caphe = fit_complex_gain(S1_caphe, VT)   # fit against original VT
+    caphe_err1 = float(frobenius_norm_diff_sq(
+        np.array([[complex(g1_caphe) * _c(S1_caphe[i,j]) for j in range(2)] for i in range(2)]),
+        VT
+    ) ** 0.5)
+    print(f"  Caphe gain g1: |g1|={abs(g1_caphe):.6f}  ∠g1={float(np.angle(g1_caphe))*180/np.pi:.2f}°")
+    print(f"  Caphe fit error ||g1·S1_caphe - V^T||_F = {caphe_err1:.6f}")
+
+    print("\n--- Fitting mesh 2 (U) via analytical optimizer (routing-corrected target) ---")
     sl2, dp2, sl2b, dp2b, _v2_static, _v2b_static, g2, S2_prog, err2 = tune_analytic_to_A(
-        U, dc_table, heater_table_static, label="mesh2"
+        U_opt, dc_table, heater_table_static, label="mesh2"
     )
-    v2_td  = dphi_to_v_lookup(dp2,  heater_table_td)
-    v2b_td = dphi_to_v_lookup(dp2b, heater_table_td)
+    v2_td  = dphi_to_v_lookup(dp2,  heater_table_static)
+    v2b_td = dphi_to_v_lookup(dp2b, heater_table_static)
     print(
         f"  Stage A: coupler_L={sl2:.2f} um  Δφ={dp2:.4f} rad  → v_td={v2_td:.3f} V\n"
         f"  Stage B: coupler_L={sl2b:.2f} um  Δφ={dp2b:.4f} rad  → v_td={v2b_td:.3f} V"
     )
-    print(f"  Circuit gain g2: |g2|={abs(g2):.6f}  ∠g2={float(np.angle(g2))*180/np.pi:.2f}°")
-    print(f"  Fit error ||g2·S2 - U||_F = {err2:.6f}")
-    print_matrix("  g2·S2 ≈ U", S2_prog)
+    print(f"  Analytical fit error ||g2·S2 - U_opt||_F = {err2:.6f}")
+    print_matrix("  g2·S2 ≈ P_diff·U·P_diff (analytical)", S2_prog)
 
-    combined_err = (err1 ** 2 + err2 ** 2) ** 0.5
-    print(f"\n  Combined mesh fit error = {combined_err:.8f}")
+    # Calibrate actual Caphe S-matrix for mesh 2.
+    # For mesh 2 (sl≈27 um), the longer coupler changes the MZI physical size
+    # so the routing between stages does NOT add a Pd phase.  The circuit
+    # therefore implements S2_caphe ≈ g * Pd@U@Pd (not g*U).
+    # Correct fit: use Pd @ S2_caphe @ Pd ≈ (1/g2_Pd) * U.
+    # The operator uses routing_pd=True so the input/output Pd transforms are
+    # applied inside the call, yielding the correct U @ x result.
+    print("  Calibrating Caphe S-matrix for mesh 2 (2 TD probes) ...")
+    S2_caphe = measure_td_smatrix(sl2, sl2b, dp2, dp2b, v2_td, v2b_td)
+    S2_Pd    = np.array([[_c(S2_caphe[i,j]) * (1.0 if (i+j) % 2 == 0 else -1.0)
+                          for j in range(2)] for i in range(2)], dtype=complex)
+    g2_caphe = fit_complex_gain(S2_Pd, U)       # fit Pd@S2@Pd against U
+    caphe_err2 = float(frobenius_norm_diff_sq(
+        np.array([[complex(g2_caphe) * _c(S2_Pd[i,j]) for j in range(2)] for i in range(2)]),
+        U
+    ) ** 0.5)
+    print(f"  Caphe gain g2: |g2|={abs(g2_caphe):.6f}  ∠g2={float(np.angle(g2_caphe))*180/np.pi:.2f}°")
+    print(f"  Caphe fit error ||g2·(Pd·S2·Pd) - U||_F = {caphe_err2:.6f}")
+
+    combined_err = (caphe_err1 ** 2 + caphe_err2 ** 2) ** 0.5
+    print(f"\n  Combined Caphe mesh fit error = {combined_err:.8f}")
 
     # -------------------------------------------------------------------
     # Step 4: PPC time-domain computation — Caphe is the matmul engine
@@ -839,12 +931,17 @@ def main() -> int:
         "  compute any S[i,k]*input[k]."
     )
 
+    # Mesh 1: Caphe routing at sl≈9.6 um adds Pd, so S1_caphe ≈ g*VT (no extra Pd needed)
     td_mesh_vt = OpticalMeshTimeDomainOperator(
-        sl1, sl1b, dp1, dp1b, v1_td, v1b_td, g1, label="Mesh-1 (V^T)"
+        sl1, sl1b, dp1, dp1b, v1_td, v1b_td, g1_caphe,
+        label="Mesh-1 (V^T)", routing_pd=False,
     )
     td_sigma = SigmaScaler(sigma_vals)
+    # Mesh 2: Caphe routing at sl≈27 um does NOT add Pd, so S2_caphe ≈ g*Pd@U@Pd.
+    # routing_pd=True applies Pd to input and output so the net effect is U.
     td_mesh_u = OpticalMeshTimeDomainOperator(
-        sl2, sl2b, dp2, dp2b, v2_td, v2b_td, g2, label="Mesh-2 (U)"
+        sl2, sl2b, dp2, dp2b, v2_td, v2b_td, g2_caphe,
+        label="Mesh-2 (U)", routing_pd=True,
     )
 
     print(f"\n  {td_mesh_vt}")
