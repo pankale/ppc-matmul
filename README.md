@@ -186,6 +186,7 @@ The field propagation through each mesh is handled entirely by Caphe.
 | `optical_matmul_4x4_circuit.py` | `ProgrammableCascade2x2Mesh` — two MZIs in series; exposes all heater electrical ports |
 | `matmul_2x2.py` | Main script: calibration → SVD → optimizer → PPC time-domain matmul |
 | `run_and_validate.py` | Basic layout export + S-matrix power-conservation check for the unit cell |
+| `docs/target_aware_programming.md` | Target-aware vs generic programming, hardware implications, and scaling guidance |
 
 ---
 
