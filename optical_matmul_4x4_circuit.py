@@ -299,8 +299,8 @@ class ProgrammableDenseClements4x4(i3.Circuit):
             # col0 -> col1 shared lanes (modes 2 and 3)
             i3.ConnectManhattan(
                 [
-                    ("mzi_12:out2", "mzi_23:in1"),
-                    ("mzi_34:out1", "mzi_23:in2"),
+                    ("mzi_12:out1", "mzi_23:in2"),
+                    ("mzi_34:out2", "mzi_23:in1"),
                 ],
                 bend_radius=br,
                 min_straight=0,
@@ -308,8 +308,8 @@ class ProgrammableDenseClements4x4(i3.Circuit):
             # col0 -> col2 bypass lanes (modes 1 and 4)
             i3.ConnectManhattan(
                 [
-                    ("mzi_12:out1", "mzi_12b:in1"),
-                    ("mzi_34:out2", "mzi_34b:in2"),
+                    ("mzi_12:out2", "mzi_12b:in2"),
+                    ("mzi_34:out1", "mzi_34b:in1"),
                 ],
                 bend_radius=br,
                 min_straight=0,
@@ -317,8 +317,8 @@ class ProgrammableDenseClements4x4(i3.Circuit):
             # col1 -> col2 shared lanes (modes 2 and 3)
             i3.ConnectManhattan(
                 [
-                    ("mzi_23:out1", "mzi_12b:in2"),
-                    ("mzi_23:out2", "mzi_34b:in1"),
+                    ("mzi_23:out2", "mzi_12b:in1"),
+                    ("mzi_23:out1", "mzi_34b:in2"),
                 ],
                 bend_radius=br,
                 min_straight=0,
@@ -326,8 +326,8 @@ class ProgrammableDenseClements4x4(i3.Circuit):
             # col2 -> col3 shared lanes (modes 2 and 3)
             i3.ConnectManhattan(
                 [
-                    ("mzi_12b:out2", "mzi_23b:in1"),
-                    ("mzi_34b:out1", "mzi_23b:in2"),
+                    ("mzi_12b:out1", "mzi_23b:in2"),
+                    ("mzi_34b:out2", "mzi_23b:in1"),
                 ],
                 bend_radius=br,
                 min_straight=0,
@@ -337,14 +337,14 @@ class ProgrammableDenseClements4x4(i3.Circuit):
     def _default_exposed_ports(self):
         ports = {
             # Optical
-            "mzi_12:in1": "in1",
-            "mzi_12:in2": "in2",
-            "mzi_34:in1": "in3",
-            "mzi_34:in2": "in4",
-            "mzi_12b:out1": "out1",
+            "mzi_12:in1": "in3",
+            "mzi_12:in2": "in4",
+            "mzi_34:in1": "in1",
+            "mzi_34:in2": "in2",
+            "mzi_34b:out1": "out1",
             "mzi_23b:out1": "out2",
             "mzi_23b:out2": "out3",
-            "mzi_34b:out2": "out4",
+            "mzi_12b:out2": "out4",
         }
         for name in ["12", "23", "34", "12b", "23b", "34b"]:
             ports.update(_branch_electrical_port_map(f"mzi_{name}", name))
