@@ -7,6 +7,11 @@ The output fields, read by on-chip photodetectors (simulated here by Caphe
 `Probe` objects), directly give the columns of **C = A × B** — with no
 software matrix multiplication anywhere in the result path.
 
+This repository now also includes dense one-go programmable flows for:
+
+- **4×4** (`matmul_4x4_dense_int_test.py`, including `--target-aware` mode)
+- **16×16** (`matmul_16x16_dense_target_aware_test.py`, with multi-stage tuning options)
+
 ---
 
 ## What the circuit is expected to perform
@@ -185,6 +190,9 @@ The field propagation through each mesh is handled entirely by Caphe.
 | `optical_matmul_cell.py` | `OpticalMatmulCell2x2` — the MZI unit cell circuit definition |
 | `optical_matmul_4x4_circuit.py` | `ProgrammableCascade2x2Mesh` — two MZIs in series; exposes all heater electrical ports |
 | `matmul_2x2.py` | Main script: calibration → SVD → optimizer → PPC time-domain matmul |
+| `matmul_4x4_dense_int_test.py` | Dense 4×4 one-go matmul with optional target-aware and high-accuracy programming |
+| `matmul_16x16_dense_target_aware_test.py` | Dense 16×16 programmable calibration/matmul test with generic→target-aware flow |
+| `run_dense_4x4_blocks.py` | Quick dense 4×4 mesh structure and S-matrix sanity checks |
 | `run_and_validate.py` | Basic layout export + S-matrix power-conservation check for the unit cell |
 | `docs/target_aware_programming.md` | Target-aware vs generic programming, hardware implications, and scaling guidance |
 | `docs/ppc_lineage_map.md` | Luceda PPC baseline vs repository-added matmul layers |
@@ -211,6 +219,61 @@ cd ~/luceda/TestDesign
 ```bash
 $HOME/luceda/envs/ipkiss3/bin/python matmul_2x2.py
 ```
+
+### Run dense 4×4 one-go matmul
+
+```bash
+$HOME/luceda/envs/ipkiss3/bin/python matmul_4x4_dense_int_test.py --target-aware
+```
+
+Useful options:
+
+- `--high-accuracy` (slower, usually lower error)
+- `--optimize-couplers` (largest search space, slowest)
+
+### Run dense 16×16 programmable test
+
+```bash
+$HOME/luceda/envs/ipkiss3/bin/python matmul_16x16_dense_target_aware_test.py --mode target-aware
+```
+
+Useful options:
+
+- `--optimize-arm`
+- `--edge-priority`
+- `--tail-row-priority`
+
+### Recommended command presets
+
+#### Dense 4×4
+
+- **Fast sanity run**
+  ```bash
+  $HOME/luceda/envs/ipkiss3/bin/python matmul_4x4_dense_int_test.py
+  ```
+- **Balanced (recommended)**
+  ```bash
+  $HOME/luceda/envs/ipkiss3/bin/python matmul_4x4_dense_int_test.py --target-aware
+  ```
+- **Highest-accuracy search (slowest)**
+  ```bash
+  $HOME/luceda/envs/ipkiss3/bin/python matmul_4x4_dense_int_test.py --target-aware --high-accuracy --optimize-couplers
+  ```
+
+#### Dense 16×16
+
+- **Fast baseline**
+  ```bash
+  $HOME/luceda/envs/ipkiss3/bin/python matmul_16x16_dense_target_aware_test.py --mode target-aware
+  ```
+- **Balanced (recommended)**
+  ```bash
+  $HOME/luceda/envs/ipkiss3/bin/python matmul_16x16_dense_target_aware_test.py --mode target-aware --optimize-arm
+  ```
+- **Edge/tail-row focused tuning (slowest)**
+  ```bash
+  $HOME/luceda/envs/ipkiss3/bin/python matmul_16x16_dense_target_aware_test.py --mode target-aware --optimize-arm --edge-priority --tail-row-priority
+  ```
 
 Expected output (truncated):
 
