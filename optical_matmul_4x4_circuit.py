@@ -349,3 +349,105 @@ class ProgrammableDenseClements4x4(i3.Circuit):
         for name in ["12", "23", "34", "12b", "23b", "34b"]:
             ports.update(_branch_electrical_port_map(f"mzi_{name}", name))
         return ports
+
+
+class ProgrammableDenseClementsNxN(i3.Circuit):
+    """
+    Generic dense Clements mesh for even N (uniform MZI geometry).
+
+    This class is intended for scalable architecture experiments (e.g. 16x16),
+    while `ProgrammableDenseClements4x4` remains the explicit reference layout.
+    """
+
+    _name_prefix = "DENSENXN"
+    n_modes = i3.PositiveNumberProperty(default=16.0, doc="Even number of modes.")
+    coupler = i3.PositiveNumberProperty(default=10.0, doc="Uniform coupler straight_length [um].")
+    arm = i3.PositiveNumberProperty(default=120.0, doc="Uniform heated arm length [um].")
+    stage_sep = i3.PositiveNumberProperty(default=220.0, doc="X offset between columns [um].")
+    mode_sep = i3.PositiveNumberProperty(default=80.0, doc="Vertical spacing basis [um].")
+    bend_radius = i3.PositiveNumberProperty(default=10.0)
+
+    def _column_pairs(self, col: int, n: int) -> list[tuple[int, int]]:
+        start = 0 if (col % 2 == 0) else 1
+        return [(m, m + 1) for m in range(start, n - 1, 2)]
+
+    def _inst_name(self, col: int, a: int, b: int) -> str:
+        return f"mzi_c{col}_m{a+1}_{b+1}"
+
+    def _default_specs(self):
+        n = int(round(float(self.n_modes)))
+        if n < 2 or n % 2 != 0:
+            raise ValueError(f"n_modes must be an even integer >= 2 (got {self.n_modes})")
+
+        specs = []
+        links = []
+        source: dict[int, str] = {}
+
+        for col in range(n - 1):
+            pairs = self._column_pairs(col, n)
+            # Place and instantiate all MZIs in this column.
+            for (a, b) in pairs:
+                nm = self._inst_name(col, a, b)
+                mzi = OpticalMatmulCell2x2(
+                    name=self.name + f"_{nm}",
+                    coupler_straight=self.coupler,
+                    arm_length=self.arm,
+                )
+                specs.append(i3.Inst(nm, mzi))
+                # Vertical placement by pair center index.
+                y = (((n - 1) / 2.0) - (a + 0.5)) * self.mode_sep
+                specs.append(i3.Place(nm, (col * self.stage_sep, y)))
+
+            # Add inter-column optical links and advance mode sources.
+            new_source = dict(source)
+            for (a, b) in pairs:
+                nm = self._inst_name(col, a, b)
+                if col > 0:
+                    links.append((source[a], f"{nm}:in1"))
+                    links.append((source[b], f"{nm}:in2"))
+                new_source[a] = f"{nm}:out1"
+                new_source[b] = f"{nm}:out2"
+            source = new_source
+
+        if links:
+            specs.append(i3.ConnectManhattan(links, bend_radius=self.bend_radius, min_straight=0))
+        return specs
+
+    def _default_exposed_ports(self):
+        n = int(round(float(self.n_modes)))
+        if n < 2 or n % 2 != 0:
+            raise ValueError(f"n_modes must be an even integer >= 2 (got {self.n_modes})")
+
+        ports: dict[str, str] = {}
+        source: dict[int, str] = {}
+
+        # Inputs are always at column 0 (which pairs all modes for even N).
+        for (a, b) in self._column_pairs(0, n):
+            nm = self._inst_name(0, a, b)
+            ports[f"{nm}:in1"] = f"in{a+1}"
+            ports[f"{nm}:in2"] = f"in{b+1}"
+            source[a] = f"{nm}:out1"
+            source[b] = f"{nm}:out2"
+            ports.update(_branch_electrical_port_map(nm, f"c0_m{a+1}_{b+1}"))
+
+        # Build source map through remaining columns and expose electrical ports.
+        for col in range(1, n - 1):
+            pairs = self._column_pairs(col, n)
+            new_source = dict(source)
+            for (a, b) in pairs:
+                nm = self._inst_name(col, a, b)
+                new_source[a] = f"{nm}:out1"
+                new_source[b] = f"{nm}:out2"
+                ports.update(_branch_electrical_port_map(nm, f"c{col}_m{a+1}_{b+1}"))
+            source = new_source
+
+        for m in range(n):
+            ports[source[m]] = f"out{m+1}"
+        return ports
+
+
+class ProgrammableDenseClements16x16(ProgrammableDenseClementsNxN):
+    """Convenience 16x16 dense Clements wrapper."""
+
+    _name_prefix = "DENSE16X16"
+    n_modes = i3.PositiveNumberProperty(default=16.0)

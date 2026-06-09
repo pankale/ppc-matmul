@@ -187,6 +187,7 @@ The field propagation through each mesh is handled entirely by Caphe.
 | `matmul_2x2.py` | Main script: calibration → SVD → optimizer → PPC time-domain matmul |
 | `run_and_validate.py` | Basic layout export + S-matrix power-conservation check for the unit cell |
 | `docs/target_aware_programming.md` | Target-aware vs generic programming, hardware implications, and scaling guidance |
+| `docs/ppc_lineage_map.md` | Luceda PPC baseline vs repository-added matmul layers |
 
 ---
 

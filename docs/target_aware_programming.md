@@ -173,3 +173,40 @@ For conservative generic operator programming:
 ```
 
 Use both and compare to understand robustness vs workload-optimized accuracy.
+
+
+9. Similarity to GPUs vs ASICs
+-------------------------------------------------------
+Hardware	                  |Flexibility	  |Efficiency
+-------------------------------------------------------
+GPU	                        |very high	    |moderate
+TPU	                        |medium	        |high
+ASIC	                      |low	very      |high
+TPU	                        |medium	        |high
+Target-aware photonics	    |lower	        |potentially extreme
+
+10. Very important insight
+
+Large AI models already have:
+
+- repeated layers
+- repeated statistics
+- structured matrices
+
+So even “different models” often share similar operating regions.
+
+Meaning:
+
+- calibration reuse is possible
+- partial retuning may suffice
+
+11. The deeper truth
+
+Photonic AI probably will NOT become:
+
+-  universal CPU replacement
+
+Instead it will likely become:
+
+- ultra-efficient inference acceleration for:
+- large repeated tensor operations
