@@ -55,10 +55,10 @@ class OpticalMatmulCell2x2(i3.Circuit):
             i3.Inst("arm_top", self.arm_top),
             i3.Inst("arm_bot", self.arm_bot),
             i3.Place("dc_in", (0, 0)),
-            i3.Place("arm_top:in", (2 * br, 0), relative_to="dc_in:out2"),
-            i3.Place("arm_bot:in", (2 * br, 0), relative_to="dc_in:out1"),
-            i3.Place("dc_out:in1", (2 * br, 0), relative_to="arm_bot:out"),
-            i3.Place("dc_out:in2", (2 * br, 0), relative_to="arm_top:out"),
+            i3.Place("arm_top:in", (2 * br, 2 * br), relative_to="dc_in:out2"),
+            i3.Place("arm_bot:in", (2 * br, -2 * br), relative_to="dc_in:out1"),
+            i3.Place("dc_out:in1", (2 * br, 2 * br), relative_to="arm_bot:out"),
+            i3.Place("dc_out:in2", (2 * br, -2 * br), relative_to="arm_top:out"),
             i3.ConnectManhattan(
                 [
                     ("dc_in:out1", "arm_bot:in"),
