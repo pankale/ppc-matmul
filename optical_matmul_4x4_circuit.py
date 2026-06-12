@@ -43,7 +43,7 @@ class ProgrammableCascade2x2Mesh(i3.Circuit):
     arm_b = i3.PositiveNumberProperty(default=145.0, doc="Second MZI arm length [um].")
     coupler_a = i3.PositiveNumberProperty(default=10.0, doc="First DC straight_length [um].")
     coupler_b = i3.PositiveNumberProperty(default=10.0, doc="Second DC straight_length [um].")
-    stage_sep = i3.PositiveNumberProperty(default=220.0, doc="East offset of stage-B MZI [um].")
+    stage_sep = i3.PositiveNumberProperty(default=50.0, doc="East offset of stage-B MZI [um].")
     bend_radius = i3.PositiveNumberProperty(default=10.0)
 
     def _default_specs(self):
@@ -62,7 +62,7 @@ class ProgrammableCascade2x2Mesh(i3.Circuit):
             i3.Inst("mzi_a", mzi_a),
             i3.Inst("mzi_b", mzi_b),
             i3.Place("mzi_a", (0, 0)),
-            i3.Place("mzi_b", (self.stage_sep, 0), relative_to="mzi_a"),
+            i3.Place("mzi_b:in1", (self.stage_sep, 0), relative_to="mzi_a:out1"),
             i3.ConnectManhattan(
                 [("mzi_a:out1", "mzi_b:in1"), ("mzi_a:out2", "mzi_b:in2")],
                 bend_radius=br,
