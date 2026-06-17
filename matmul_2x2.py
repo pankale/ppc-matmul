@@ -23,7 +23,10 @@ Calibration (one-time, three stages)
 -------------------------------------
   1. DC coupling table   — coupler_straight → (t, κ)  via get_smatrix
   2. Static heater table — voltage → Δφ via v_bias_dc parameter (optimizer only)
-  3. TD heater table     — voltage → Δφ via electrical-port driving (testbench)
+  3. TD heater table     — voltage → Δφ via electrical-port driving (testbench);
+                           one table per stage arm length (A=120 µm, B=145 µm).
+                           Tables are cached under ``calibration_cache/`` as .npz
+                           files keyed by arm length (reused on subsequent runs).
 
 The optimizer uses the analytical MZI formula + static calibration (fast).
 The time-domain testbench uses the TD calibration table (correct model).
@@ -197,10 +200,120 @@ def _caphe_heater_phase_td(
     return float(np.angle(complex(result["prb"][-1])))
 
 
+# TD heater calibration cache (see build_heater_table_td).
+TD_HEATER_CACHE_VERSION = 1
+TD_HEATER_CACHE_DIRNAME = "calibration_cache"
+TD_CALIB_WAVELENGTH = 1.55
+TD_CALIB_DT = 1e-7
+TD_CALIB_T1 = 2e-5
+
+
+def _default_td_voltages() -> list[float]:
+    return [round(v * 0.1, 1) for v in range(0, 101)]  # 0..10 V in 0.1 V steps
+
+
+def _td_heater_cache_dir(cache_dir: str | None = None) -> str:
+    if cache_dir is None:
+        cache_dir = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            TD_HEATER_CACHE_DIRNAME,
+        )
+    os.makedirs(cache_dir, exist_ok=True)
+    return cache_dir
+
+
+def _td_heater_cache_path(arm_length: float, cache_dir: str) -> str:
+    tag = f"L{arm_length:.4f}".replace(".", "p")
+    fname = f"heater_td_{tag}_v{TD_HEATER_CACHE_VERSION}.npz"
+    return os.path.join(cache_dir, fname)
+
+
+def _voltages_match(expected: list[float], stored: np.ndarray) -> bool:
+    if len(expected) != int(stored.size):
+        return False
+    return bool(np.allclose(np.asarray(expected, dtype=float), stored, atol=1e-9, rtol=0.0))
+
+
+def _load_td_heater_cache(
+    path: str,
+    arm_length: float,
+    voltages: list[float],
+) -> dict[float, float] | None:
+    try:
+        data = np.load(path, allow_pickle=False)
+    except (OSError, ValueError):
+        return None
+
+    required = (
+        "cache_version",
+        "arm_length",
+        "wavelength",
+        "dt",
+        "t1",
+        "voltages",
+        "delta_phi",
+    )
+    if not all(key in data.files for key in required):
+        return None
+
+    if int(data["cache_version"]) != TD_HEATER_CACHE_VERSION:
+        return None
+    if not np.isclose(float(data["arm_length"]), float(arm_length), atol=1e-6, rtol=0.0):
+        return None
+    if not np.isclose(float(data["wavelength"]), TD_CALIB_WAVELENGTH, atol=1e-9, rtol=0.0):
+        return None
+    if not np.isclose(float(data["dt"]), TD_CALIB_DT, atol=1e-12, rtol=0.0):
+        return None
+    if not np.isclose(float(data["t1"]), TD_CALIB_T1, atol=1e-12, rtol=0.0):
+        return None
+    if not _voltages_match(voltages, np.asarray(data["voltages"], dtype=float)):
+        return None
+
+    stored_v = np.asarray(data["voltages"], dtype=float)
+    stored_phi = np.asarray(data["delta_phi"], dtype=float)
+    return {float(v): float(phi) for v, phi in zip(stored_v, stored_phi)}
+
+
+def _save_td_heater_cache(
+    path: str,
+    arm_length: float,
+    voltages: list[float],
+    table: dict[float, float],
+) -> None:
+    v_arr = np.asarray(sorted(table.keys()), dtype=float)
+    phi_arr = np.asarray([table[float(v)] for v in v_arr], dtype=float)
+    np.savez(
+        path,
+        cache_version=np.int32(TD_HEATER_CACHE_VERSION),
+        arm_length=np.float64(arm_length),
+        wavelength=np.float64(TD_CALIB_WAVELENGTH),
+        dt=np.float64(TD_CALIB_DT),
+        t1=np.float64(TD_CALIB_T1),
+        voltages=v_arr,
+        delta_phi=phi_arr,
+    )
+
+
+def _build_heater_table_td_uncached(
+    arm_length: float,
+    voltages: list[float],
+) -> dict[float, float]:
+    raw_phases = [_caphe_heater_phase_td(arm_length, v) for v in voltages]
+    unwrapped = list(np.unwrap(raw_phases))
+    base = unwrapped[0]
+    table: dict[float, float] = {}
+    for v, phi in zip(voltages, unwrapped):
+        table[v] = float(phi - base)
+    return table
+
+
 def build_heater_table_td(
     arm_length: float = 120.0,
     voltages: list[float] | None = None,
-) -> dict[float, float]:
+    *,
+    use_cache: bool = True,
+    cache_dir: str | None = None,
+) -> tuple[dict[float, float], bool]:
     """
     Time-domain heater calibration: {voltage → delta_phase_rad}.
 
@@ -212,17 +325,32 @@ def build_heater_table_td(
     so voltages from this table are directly applicable to the PPC testbench —
     unlike the ``v_bias_dc``-based ``build_heater_table()`` which can have a
     different voltage-to-phase mapping inside the HeatedWaveguide compact model.
+
+    Returns
+    -------
+    table
+        Voltage-to-phase lookup table.
+    from_cache
+        True when loaded from ``calibration_cache/*.npz`` instead of Caphe.
     """
     if voltages is None:
-        voltages = [float(v) for v in range(0, 11)]  # 0..10 V integer steps
-    raw_phases = [_caphe_heater_phase_td(arm_length, v) for v in voltages]
-    # Unwrap so the table is monotonically increasing (same reason as build_heater_table).
-    unwrapped = list(np.unwrap(raw_phases))
-    base = unwrapped[0]
-    table: dict[float, float] = {}
-    for v, phi in zip(voltages, unwrapped):
-        table[v] = float(phi - base)
-    return table
+        voltages = _default_td_voltages()
+
+    if use_cache:
+        cache_root = _td_heater_cache_dir(cache_dir)
+        cache_path = _td_heater_cache_path(arm_length, cache_root)
+        cached = _load_td_heater_cache(cache_path, arm_length, voltages)
+        if cached is not None:
+            return cached, True
+
+    table = _build_heater_table_td_uncached(arm_length, voltages)
+
+    if use_cache:
+        cache_root = _td_heater_cache_dir(cache_dir)
+        cache_path = _td_heater_cache_path(arm_length, cache_root)
+        _save_td_heater_cache(cache_path, arm_length, voltages, table)
+
+    return table, False
 
 
 # ---------------------------------------------------------------------------
@@ -268,10 +396,50 @@ def cascade_smatrices(T_a: np.ndarray, T_b: np.ndarray) -> np.ndarray:
 # Fitting helpers
 # ---------------------------------------------------------------------------
 
-def print_matrix(name: str, M: np.ndarray) -> None:
+def _matrix_is_integer_like(M: np.ndarray, tol: float = 1e-9) -> bool:
+    """True when every element is (near) a real integer."""
+    arr = np.asarray(M)
+    if np.iscomplexobj(arr) and not np.allclose(arr.imag, 0.0, atol=tol, rtol=0.0):
+        return False
+    real = np.real(arr)
+    return bool(np.allclose(real, np.round(real), atol=tol, rtol=0.0))
+
+
+def print_matrix(name: str, M: np.ndarray, *, as_int: bool | None = None) -> None:
     print(f"\n{name} ({M.shape[0]}x{M.shape[1]}):")
-    with np.printoptions(precision=4, suppress=True):
-        print(M)
+    arr = np.asarray(M)
+    if as_int is None:
+        as_int = _matrix_is_integer_like(arr)
+    if as_int:
+        display = np.round(np.real(arr)).astype(int)
+        print(np.array2string(display, separator=" "))
+    else:
+        with np.printoptions(precision=4, suppress=True):
+            print(arr)
+
+
+def matmul_reference_2x2(A: np.ndarray, B: np.ndarray) -> np.ndarray:
+    """Reference 2x2 matrix product using scalar loops (verification only)."""
+    C = np.zeros((2, 2), dtype=float)
+    for i in range(2):
+        for j in range(2):
+            acc = 0.0
+            for k in range(2):
+                acc += float(A[i, k]) * float(B[k, j])
+            C[i, j] = acc
+    return C
+
+
+def relative_error_percent(actual: np.ndarray, expected: np.ndarray, eps: float = 1e-12) -> np.ndarray:
+    """Element-wise relative error percentage: |a-e|/max(|e|,eps)*100."""
+    rel = np.zeros((2, 2), dtype=float)
+    for i in range(2):
+        for j in range(2):
+            e = float(expected[i, j])
+            a = float(actual[i, j])
+            denom = max(abs(e), eps)
+            rel[i, j] = abs(a - e) / denom * 100.0
+    return rel
 
 
 def fit_complex_gain(S: np.ndarray, A_target: np.ndarray) -> complex:
@@ -491,6 +659,10 @@ class SigmaScaler:
 # Module-level counter to ensure unique IPKISS cell names across calls.
 _TD_CALL_COUNT: list[int] = [0]
 
+# Match ProgrammableCascade2x2Mesh defaults (stage A shorter, stage B longer).
+ARM_A_REF = 120.0
+ARM_B_REF = 145.0
+
 
 def _opt_excitation(amplitude: complex):
     """Constant CW optical field excitation at given complex amplitude."""
@@ -519,7 +691,8 @@ def run_mesh_time_response(
     v_b: float,
     input_vec: np.ndarray,
     *,
-    arm_length: float = 120.0,
+    arm_a: float = ARM_A_REF,
+    arm_b: float = ARM_B_REF,
     wavelength: float = 1.55,
     dt: float = 1e-7,
     t1: float = 1e-5,
@@ -555,8 +728,8 @@ def run_mesh_time_response(
         name=f"td_mesh_{uid}",
         coupler_a=float(coupler_a),
         coupler_b=float(coupler_b),
-        arm_a=float(arm_length),
-        arm_b=float(arm_length),
+        arm_a=float(arm_a),
+        arm_b=float(arm_b),
     )
 
     b1, b2 = complex(input_vec[0]), complex(input_vec[1])
@@ -624,7 +797,8 @@ def measure_td_smatrix(
     v_a: float,
     v_b: float,
     *,
-    arm_length: float = 120.0,
+    arm_a: float = ARM_A_REF,
+    arm_b: float = ARM_B_REF,
 ) -> np.ndarray:
     """
     Measure the 2×2 S-matrix of a programmed mesh via two TD simulations.
@@ -638,9 +812,9 @@ def measure_td_smatrix(
     e1 = np.array([1.0 + 0j, 0.0 + 0j])
     e2 = np.array([0.0 + 0j, 1.0 + 0j])
     col1 = run_mesh_time_response(coupler_a, coupler_b, dp_a, dp_b, v_a, v_b, e1,
-                                  arm_length=arm_length)
+                                  arm_a=arm_a, arm_b=arm_b)
     col2 = run_mesh_time_response(coupler_a, coupler_b, dp_a, dp_b, v_a, v_b, e2,
-                                  arm_length=arm_length)
+                                  arm_a=arm_a, arm_b=arm_b)
     return np.column_stack([col1, col2])
 
 
@@ -670,6 +844,8 @@ class OpticalMeshTimeDomainOperator:
         g: complex,
         label: str = "",
         routing_pd: bool = False,
+        arm_a: float = ARM_A_REF,
+        arm_b: float = ARM_B_REF,
     ):
         self._coupler_a = coupler_a
         self._coupler_b = coupler_b
@@ -677,6 +853,8 @@ class OpticalMeshTimeDomainOperator:
         self._dp_b = dp_b
         self._v_a = v_a
         self._v_b = v_b
+        self._arm_a = float(arm_a)
+        self._arm_b = float(arm_b)
         self._g = complex(g)
         self.label = label
         # Some coupler geometries cause the interconnect waveguide between the
@@ -708,6 +886,8 @@ class OpticalMeshTimeDomainOperator:
             self._dp_a, self._dp_b,
             self._v_a, self._v_b,
             in_vec,
+            arm_a=self._arm_a,
+            arm_b=self._arm_b,
         )
 
         if self._routing_pd:
@@ -787,7 +967,8 @@ def main() -> int:
     # -------------------------------------------------------------------
     # DC coupling table — static S-matrix, used only by the optimizer.
     print("\n--- [Calibration 1/3] DC coupling (SiDirectionalCouplerS) ---")
-    arm_ref = 120.0
+    arm_ref_a = ARM_A_REF
+    arm_ref_b = ARM_B_REF
     dc_table = build_dc_table()
     sls = sorted(dc_table.keys())
     print(f"  Scanned {len(sls)} coupler lengths ({sls[0]:.0f}..{sls[-1]:.0f} um)")
@@ -798,7 +979,7 @@ def main() -> int:
     # Static heater table — v_bias_dc model, used only by the optimizer to
     # find the right phase shifts.  NOT used to drive the time-domain testbench.
     print("\n--- [Calibration 2/3] Heater phase via v_bias_dc (for optimizer only) ---")
-    heater_table_static = build_heater_table(arm_length=arm_ref)
+    heater_table_static = build_heater_table(arm_length=arm_ref_a)
     vs = sorted(heater_table_static.keys())
     print(f"  Scanned {len(vs)} voltages ({vs[0]:.1f}..{vs[-1]:.1f} V)")
     for v in [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]:
@@ -806,17 +987,22 @@ def main() -> int:
             dp = heater_table_static[v]
             print(f"  v={v:.1f} V: Δφ={dp:.4f} rad ({dp*180/np.pi:.1f} deg)")
 
-    # Time-domain heater table — same electrical-port model as the testbench.
-    # This is the correct voltage source for run_mesh_time_response / get_time_response.
+    # Time-domain heater tables — per-stage arm lengths, same electrical-port
+    # model as run_mesh_time_response / get_time_response.
     print("\n--- [Calibration 3/3] Heater phase via get_time_response (for PPC testbench) ---")
-    heater_table_td = build_heater_table_td(arm_length=arm_ref)
-    vs_td = sorted(heater_table_td.keys())
-    print(f"  Scanned {len(vs_td)} voltages ({vs_td[0]:.0f}..{vs_td[-1]:.0f} V)")
-    for v in [0, 1, 2, 3, 4, 5]:
-        vf = float(v)
-        if vf in heater_table_td:
-            dp = heater_table_td[vf]
-            print(f"  v={v} V: Δφ={dp:.4f} rad ({dp*180/np.pi:.1f} deg)")
+    heater_table_td_a, cached_td_a = build_heater_table_td(arm_length=arm_ref_a)
+    heater_table_td_b, cached_td_b = build_heater_table_td(arm_length=arm_ref_b)
+    for arm_label, heater_table_td, from_cache in (
+        ("stage A", heater_table_td_a, cached_td_a),
+        ("stage B", heater_table_td_b, cached_td_b),
+    ):
+        vs_td = sorted(heater_table_td.keys())
+        source = "loaded from cache" if from_cache else f"scanned {len(vs_td)} voltages via Caphe"
+        print(f"  {arm_label}: {source} ({vs_td[0]:.1f}..{vs_td[-1]:.1f} V)")
+        for v in [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]:
+            if v in heater_table_td:
+                dp = heater_table_td[v]
+                print(f"    v={v:.1f} V: Δφ={dp:.4f} rad ({dp*180/np.pi:.1f} deg)")
 
     # -------------------------------------------------------------------
     # Step 2: SVD decomposition of A
@@ -848,9 +1034,9 @@ def main() -> int:
     sl1, dp1, sl1b, dp1b, _v1_static, _v1b_static, g1, S1_prog, err1 = tune_analytic_to_A(
         VT_opt, dc_table, heater_table_static, label="mesh1"
     )
-    # Convert phase shifts → voltages using the fine-step static table (0.1 V).
-    v1_td  = dphi_to_v_lookup(dp1,  heater_table_static)
-    v1b_td = dphi_to_v_lookup(dp1b, heater_table_static)
+    # Convert phase shifts → voltages using TD tables (stage A vs stage B arms).
+    v1_td  = dphi_to_v_lookup(dp1,  heater_table_td_a)
+    v1b_td = dphi_to_v_lookup(dp1b, heater_table_td_b)
     print(
         f"  Stage A: coupler_L={sl1:.2f} um  Δφ={dp1:.4f} rad  → v_td={v1_td:.3f} V\n"
         f"  Stage B: coupler_L={sl1b:.2f} um  Δφ={dp1b:.4f} rad  → v_td={v1b_td:.3f} V"
@@ -863,7 +1049,8 @@ def main() -> int:
     # introduces a P_diff = diag(1,-1) routing phase.  The optimizer targets
     # Pd@VT@Pd so that Caphe's Pd routing cancels it: S1_caphe ≈ g * VT.
     print("  Calibrating Caphe S-matrix for mesh 1 (2 TD probes) ...")
-    S1_caphe = measure_td_smatrix(sl1, sl1b, dp1, dp1b, v1_td, v1b_td)
+    S1_caphe = measure_td_smatrix(sl1, sl1b, dp1, dp1b, v1_td, v1b_td,
+                                  arm_a=arm_ref_a, arm_b=arm_ref_b)
     g1_caphe = fit_complex_gain(S1_caphe, VT)   # fit against original VT
     caphe_err1 = float(frobenius_norm_diff_sq(
         np.array([[complex(g1_caphe) * _c(S1_caphe[i,j]) for j in range(2)] for i in range(2)]),
@@ -876,8 +1063,8 @@ def main() -> int:
     sl2, dp2, sl2b, dp2b, _v2_static, _v2b_static, g2, S2_prog, err2 = tune_analytic_to_A(
         U_opt, dc_table, heater_table_static, label="mesh2"
     )
-    v2_td  = dphi_to_v_lookup(dp2,  heater_table_static)
-    v2b_td = dphi_to_v_lookup(dp2b, heater_table_static)
+    v2_td  = dphi_to_v_lookup(dp2,  heater_table_td_a)
+    v2b_td = dphi_to_v_lookup(dp2b, heater_table_td_b)
     print(
         f"  Stage A: coupler_L={sl2:.2f} um  Δφ={dp2:.4f} rad  → v_td={v2_td:.3f} V\n"
         f"  Stage B: coupler_L={sl2b:.2f} um  Δφ={dp2b:.4f} rad  → v_td={v2b_td:.3f} V"
@@ -893,7 +1080,8 @@ def main() -> int:
     # The operator uses routing_pd=True so the input/output Pd transforms are
     # applied inside the call, yielding the correct U @ x result.
     print("  Calibrating Caphe S-matrix for mesh 2 (2 TD probes) ...")
-    S2_caphe = measure_td_smatrix(sl2, sl2b, dp2, dp2b, v2_td, v2b_td)
+    S2_caphe = measure_td_smatrix(sl2, sl2b, dp2, dp2b, v2_td, v2b_td,
+                                  arm_a=arm_ref_a, arm_b=arm_ref_b)
     S2_Pd    = np.array([[_c(S2_caphe[i,j]) * (1.0 if (i+j) % 2 == 0 else -1.0)
                           for j in range(2)] for i in range(2)], dtype=complex)
     g2_caphe = fit_complex_gain(S2_Pd, U)       # fit Pd@S2@Pd against U
@@ -935,6 +1123,7 @@ def main() -> int:
     td_mesh_vt = OpticalMeshTimeDomainOperator(
         sl1, sl1b, dp1, dp1b, v1_td, v1b_td, g1_caphe,
         label="Mesh-1 (V^T)", routing_pd=False,
+        arm_a=arm_ref_a, arm_b=arm_ref_b,
     )
     td_sigma = SigmaScaler(sigma_vals)
     # Mesh 2: Caphe routing at sl≈27 um does NOT add Pd, so S2_caphe ≈ g*Pd@U@Pd.
@@ -942,6 +1131,7 @@ def main() -> int:
     td_mesh_u = OpticalMeshTimeDomainOperator(
         sl2, sl2b, dp2, dp2b, v2_td, v2b_td, g2_caphe,
         label="Mesh-2 (U)", routing_pd=True,
+        arm_a=arm_ref_a, arm_b=arm_ref_b,
     )
 
     print(f"\n  {td_mesh_vt}")
@@ -952,11 +1142,22 @@ def main() -> int:
 
     print("\n  Running Caphe time-domain simulation for each column of B ...")
     C = computer.compute(B_user)
+    C_real = C.real
+    C_expected = matmul_reference_2x2(A_user, B_user)
+    abs_err = np.abs(C_real - C_expected)
+    rel_err = relative_error_percent(C_real, C_expected)
 
     print("\n=== RESULT: C = A @ B ===")
     print_matrix(
         "C  [from Caphe get_time_response — no user-level matrix multiply]",
-        C.real,
+        C_real,
+    )
+    print_matrix("Expected C = A @ B (reference)", C_expected)
+    print_matrix("Absolute error |C_optical - C_expected|", abs_err)
+    print_matrix("Relative error (%)", rel_err)
+    print(
+        f"\nError margin: max={float(np.max(rel_err)):.4f}%  "
+        f"mean={float(np.mean(rel_err)):.4f}%"
     )
     print(
         "\nTo program the physical chip:\n"

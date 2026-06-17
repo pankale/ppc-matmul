@@ -196,6 +196,7 @@ The field propagation through each mesh is handled entirely by Caphe.
 | `run_and_validate.py` | Basic layout export + S-matrix power-conservation check for the unit cell |
 | `docs/target_aware_programming.md` | Target-aware vs generic programming, hardware implications, and scaling guidance |
 | `docs/ppc_lineage_map.md` | Luceda PPC baseline vs repository-added matmul layers |
+| `docs/future_works/README.md` | Index of planned future enhancements |
 
 ---
 
